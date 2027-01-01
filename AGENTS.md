@@ -1,95 +1,28 @@
 # AGENTS.md
 
-Guidance for AI agents working in the `dga-mcp` repository.
+Rules for AI agents working on this code. The [README](README.md) explains what the server does and how to set it up.
 
-## Project Overview
+## Checking a change
 
-A Model Context Protocol (MCP) server that exposes the Digital Guitar Archive API to AI assistants. Built with TypeScript and [FastMCP](https://github.com/jlowin/fastmcp), it provides tools, prompts, and a resource template for searching, browsing, and retrieving bibliographic guitar-music records.
+- There are no tests or linter. `npm run build` must compile cleanly; keep TypeScript's `strict` mode on.
+- The build writes `dist/`, which Claude Desktop runs. If a change needs a newer API, build only once that API is live.
+- The live site is rate limited. Test error handling against a local stub (set `API_URL`), never with bursts of live requests.
 
-The server is a stateless proxy to the live production API at `https://digitalguitararchive.com/archive/api`. It holds no database of its own.
+## Code
 
-## Tech Stack
+- Everything is in `src/mcp-server.ts`. The server stores nothing: no database, cache or saved state.
+- All requests go through `apiCall`, which handles timeouts and errors. No automatic retries or parallel requests.
+- Tools return readable text, and throw an `Error` when the API fails.
+- The server talks over stdin and stdout, so never print to stdout (`console.log`).
+- New settings come from environment variables, with a default, and go in the README table.
+- Never commit `dist/`, `node_modules/` or `.env`.
 
-- **Language:** TypeScript (`target: ES2020`, `module: commonjs`, `strict: true`)
-- **Runtime:** Node.js 18+ (uses native `fetch` and `AbortController`)
-- **MCP framework:** `fastmcp` v4 (transport: stdio)
-- **Validation:** `zod` v4 (used for tool parameter schemas)
-- **Env config:** `dotenv`
-- **Build:** `tsc` (no bundler)
+## Keeping up with the API
 
-## Repository Layout
+The API lives in the separate, private `dga-archive-legacy` project, in `api/index.php`; its current description is at <https://digitalguitararchive.com/archive/api/openapi.json>.
 
-```
-src/
-  mcp-server.ts    Single-file server: helpers, tools, prompts, resource template, entrypoint
-dist/              Build output (gitignored) — compiled mcp-server.js
-tsconfig.json      TypeScript compiler config (strict mode)
-package.json       Scripts, dependencies, package metadata
-README.md          User-facing setup + Claude Desktop configuration docs
-```
-
-The entire implementation lives in `src/mcp-server.ts`. There are no submodules, tests, or lint config currently.
-
-## Common Commands
-
-```bash
-npm install        # install dependencies
-npm run build      # compile TypeScript -> dist/ (npx tsc)
-npm start          # run the compiled server (node dist/mcp-server.js)
-npx ts-node src/mcp-server.ts   # run from source for development
-```
-
-There is **no test suite** and **no linter** configured. After edits, verify with `npm run build` — a clean compile under `strict` mode is the primary correctness check.
-
-## Architecture
-
-`src/mcp-server.ts` is organized top-to-bottom as:
-
-1. **Config** — reads `API_URL` and `REQUEST_TIMEOUT_MS` from env (with defaults).
-2. **`apiCall(endpoint)`** — central fetch helper with `AbortController`-based timeout. All upstream calls go through here; it throws on non-OK responses.
-3. **`formatRecordList(data, offset)`** — normalizes search/browse results into a human-readable text summary with pagination context.
-4. **Tools** (registered via `mcp.addTool`):
-   - `search_guitar_archive` — full-text + field filters, pagination (`limit` max 100, `offset`).
-   - `browse_by_source` — scoped to a RISM sigla `source`; reuses the `/search` endpoint.
-   - `get_record_details` — fetches `/record/{id}` and renders non-empty fields as `Label: value` lines.
-   - `list_sources` — enumerates source libraries with record counts and locations.
-   - `list_collections` — enumerates known `Local ID` → collection-name mappings; resolves non-library collections (private holdings, journals) that the `Source` RISM sigla alone does not describe.
-5. **Prompt** — `research_library_collection`, a guided research workflow template.
-6. **Resource template** — `archive://record/{id}` returns raw record JSON.
-7. **`mcp.start({ transportType: "stdio" })`** — the server communicates over stdin/stdout only.
-
-Tool parameters are validated with Zod schemas passed directly to `addTool`. Tool return values are plain strings (text content) or thrown errors.
-
-## Conventions
-
-- **Single source file.** Keep the implementation in `src/mcp-server.ts`. If it grows significantly, split into modules under `src/`.
-- **No comments** unless explaining non-obvious intent; the existing code uses sparing section comments only.
-- **Strict TypeScript.** Do not weaken `strict` mode. Avoid `any` where a type is feasible (the API helpers currently use `any` because the upstream schema is not formally typed).
-- **Tool return values are strings.** Format data for human readability; throw `Error` on upstream failures so the MCP client surfaces them.
-- **All upstream requests go through `apiCall`.** Do not call `fetch` directly elsewhere — the timeout and error handling are centralized there.
-- **`COLLECTION_NAMES` maps `Local ID` → collection name.** Keep it in sync with the upstream Local ID mapping; `resolveCollectionName` is used in `formatRecordList`, `get_record_details`, and `list_collections`. Matching falls back to case-insensitive for DB variance.
-- **Env over hardcoding.** New configurable values should read from `process.env` with a sensible default, and be documented in the README configuration table.
-
-## Environment Variables
-
-| Variable | Purpose | Default |
-|---|---|---|
-| `API_URL` | Base URL of the Digital Guitar Archive API | `https://digitalguitararchive.com/archive/api` |
-| `REQUEST_TIMEOUT_MS` | Per-request timeout in milliseconds | `15000` |
-
-## Upstream API Contract (observed)
-
-The server assumes these endpoints and response shapes from the archive API:
-
-- `GET /search?q=&title=&author=&source=&publisher=&limit=&offset=` → `{ total: number, results: [{ id, title, author, publish_date, source, local_ID? }] }`
-- `GET /record/{id}` → a record object with many optional fields (title, author, publisher, opus, instruments, source, etc.), or `{ error: ... }` when missing.
-- `GET /sources` → `{ total: number, sources: [{ source, name, country, record_count }] }`
-
-If the upstream API changes shape, update the formatters in `formatRecordList`, `get_record_details`, and `list_sources` accordingly.
-
-## Things to Avoid
-
-- Do not add a database, caching layer, or persistent state without explicit request — the server is intentionally stateless.
-- Do not introduce a bundler or transpiler beyond `tsc`.
-- Do not commit `dist/`, `node_modules/`, or `.env` (see `.gitignore`).
-- Do not commit secrets or API keys; the server requires none.
+- `COLLECTION_NAMES` is a copy of the names in that project's `data_functions.php`. A collection missing here cannot be used as a filter.
+- The API ignores options it does not know, without an error. Check that a new option really filters before relying on it.
+- Field names are case-sensitive: `local_ID` and `source_ID`, but `source_call`.
+- A missing record is a 404, not an empty result.
+- When search words or options change, update the tool descriptions too: they are all an assistant knows about searching.
