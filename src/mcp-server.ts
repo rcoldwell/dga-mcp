@@ -7,8 +7,25 @@ const REQUEST_TIMEOUT_MS = parseInt(process.env.REQUEST_TIMEOUT_MS || "15000", 1
 
 const mcp = new FastMCP({
     name: "GuitarArchiveAPI",
-    version: "1.2.0"
+    version: "1.3.0",
+    instructions:
+        "Searches the Digital Guitar Archive, a catalogue of guitar music in libraries and private collections. " +
+        "The archive limits how many requests can be made in a short time. Make calls one at a time, not in parallel. " +
+        "Prefer one precise search (OR, NOT, phrases, filters) or a higher limit (up to 100) to many small ones, " +
+        "and ask for record details only for the records that matter. " +
+        "If a call fails because of too many requests, wait about a minute before trying again; do not retry at once."
 });
+
+class ApiError extends Error {
+    constructor(readonly status: number, statusText: string) {
+        super(
+            status === 429
+                ? "429 Too Many Requests. The archive limits how often it can be called. " +
+                      "Wait about a minute before calling any tool of this server again, then make fewer calls, one at a time."
+                : `${status} ${statusText}`
+        );
+    }
+}
 
 // Helper to call the API with a configurable timeout
 async function apiCall(endpoint: string): Promise<any> {
@@ -18,7 +35,7 @@ async function apiCall(endpoint: string): Promise<any> {
     try {
         const response = await fetch(`${apiUrl}${endpoint}`, { signal: controller.signal });
         if (!response.ok) {
-            throw new Error(`API error: ${response.status} ${response.statusText}`);
+            throw new ApiError(response.status, response.statusText);
         }
         return response.json();
     } finally {
@@ -53,6 +70,32 @@ const COLLECTION_NAMES: Record<string, string> = {
     "Walter-Wiedemann": "Gitarristische Sammlung Fritz Walter und Gabriele Wiedemann",
     scheit: "Scheit Archive"
 };
+
+// Filters shared by the search and browse tools. Values the API does not know
+// would be ignored or find nothing, so only known ones are accepted.
+const filterParameters = {
+    collection: z
+        .enum(Object.keys(COLLECTION_NAMES) as [string, ...string[]])
+        .optional()
+        .describe("Only records in this collection, by Local ID (see list_collections), e.g. boije"),
+    digital: z
+        .boolean()
+        .optional()
+        .describe("Set to true for only records with a digital file (a scan or other file to open)"),
+    sort: z
+        .enum(["id", "author", "title", "source"])
+        .optional()
+        .describe("Order of the results (default id)")
+};
+
+function appendFilters(
+    params: URLSearchParams,
+    args: { collection?: string; digital?: boolean; sort?: string }
+): void {
+    if (args.collection) params.append("collection", args.collection);
+    if (args.digital) params.append("digital", "1");
+    if (args.sort) params.append("sort", args.sort);
+}
 
 // Resolve a Local ID to a human-readable collection name.
 // Returns null when the Local ID is empty or unknown. Matching falls back to
@@ -100,13 +143,20 @@ function formatRecordList(data: any, offset: number): string {
 mcp.addTool({
     name: "search_guitar_archive",
     description:
-        "Search the Digital Guitar Archive for records. Supports full-text search, field-specific filters, and pagination.",
+        "Search the Digital Guitar Archive for records by words, fields, collection or digital availability, with sorting and pagination. " +
+        "In q, title, author and publisher every word must match, in any order; accents and letter case make no difference. " +
+        'Use OR for either word (sor OR carulli), NOT or a leading minus to leave a word out (giuliani NOT sonata), ' +
+        'double quotes for an exact phrase ("grande sonate"), and a trailing * for words beginning with something (giul*). ' +
+        "AND, OR and NOT count only in capitals. There are no parentheses. At most 10 terms are used. " +
+        "Different parameters are combined, so each one narrows the results. " +
+        "Requests are rate limited: prefer one search with a higher limit to many small ones.",
     parameters: z.object({
-        q: z.string().optional().describe("Full text search across all fields"),
-        title: z.string().optional().describe("Search by title only"),
-        author: z.string().optional().describe("Search by author only"),
+        q: z.string().optional().describe("Words to find anywhere in the record, e.g. giuliani NOT sonata"),
+        title: z.string().optional().describe("Words to find in the title; takes the same operators as q"),
+        author: z.string().optional().describe("Words to find in the author; takes the same operators as q"),
         source: z.string().optional().describe("Filter by source/library (RISM sigla, e.g. US:Wc)"),
-        publisher: z.string().optional().describe("Search by publisher"),
+        publisher: z.string().optional().describe("Words to find in the publisher; takes the same operators as q"),
+        ...filterParameters,
         limit: z
             .number()
             .min(1)
@@ -122,6 +172,7 @@ mcp.addTool({
         if (args.author) params.append("author", args.author);
         if (args.source) params.append("source", args.source);
         if (args.publisher) params.append("publisher", args.publisher);
+        appendFilters(params, args);
         params.append("limit", String(args.limit));
         params.append("offset", String(args.offset));
 
@@ -129,7 +180,7 @@ mcp.addTool({
             const data = await apiCall(`/search?${params.toString()}`);
             return formatRecordList(data, args.offset);
         } catch (error) {
-            throw new Error(`API error: ${error}`);
+            throw new Error(`API error: ${error instanceof Error ? error.message : error}`);
         }
     }
 });
@@ -138,9 +189,10 @@ mcp.addTool({
 mcp.addTool({
     name: "browse_by_source",
     description:
-        "Browse records from a specific source library by its RISM sigla. Supports pagination.",
+        "Browse records from a specific source library by its RISM sigla, optionally only one collection or only records with a digital file. Supports sorting and pagination.",
     parameters: z.object({
         source: z.string().describe("RISM sigla of the source library (e.g. US:Wc)"),
+        ...filterParameters,
         limit: z
             .number()
             .min(1)
@@ -152,6 +204,7 @@ mcp.addTool({
     execute: async (args) => {
         const params = new URLSearchParams();
         params.append("source", args.source);
+        appendFilters(params, args);
         params.append("limit", String(args.limit));
         params.append("offset", String(args.offset));
 
@@ -159,7 +212,7 @@ mcp.addTool({
             const data = await apiCall(`/search?${params.toString()}`);
             return formatRecordList(data, args.offset);
         } catch (error) {
-            throw new Error(`API error: ${error}`);
+            throw new Error(`API error: ${error instanceof Error ? error.message : error}`);
         }
     }
 });
@@ -167,17 +220,13 @@ mcp.addTool({
 // Tool: Get full details for a specific record
 mcp.addTool({
     name: "get_record_details",
-    description: "Get full bibliographic details for a specific record by its ID",
+    description: "Get full bibliographic details for a specific record by its ID. Requests are rate limited: look up only the records that matter, one at a time.",
     parameters: z.object({
         record_id: z.number().describe("The ID of the record to retrieve")
     }),
     execute: async (args) => {
         try {
             const r = await apiCall(`/record/${args.record_id}`);
-
-            if (!r || r.error) {
-                return `Record ID ${args.record_id} not found.`;
-            }
 
             const fields: [string, any][] = [
                 ["ID", r.id],
@@ -205,7 +254,7 @@ mcp.addTool({
                 ["Volume Number", r.volume_number],
                 ["Source", r.source],
                 ["Source ID", r.source_ID],
-                ["Source Call", r.source_Call],
+                ["Source Call", r.source_call],
                 ["Local ID", r.local_ID],
                 ["Collection", resolveCollectionName(r.local_ID)],
                 ["Source Notes 1", r.source_notes1],
@@ -225,7 +274,10 @@ mcp.addTool({
 
             return details.join("\n");
         } catch (error) {
-            throw new Error(`API error: ${error}`);
+            if (error instanceof ApiError && error.status === 404) {
+                return `Record ID ${args.record_id} not found.`;
+            }
+            throw new Error(`API error: ${error instanceof Error ? error.message : error}`);
         }
     }
 });
@@ -252,7 +304,7 @@ mcp.addTool({
 
             return output.join("\n");
         } catch (error) {
-            throw new Error(`API error: ${error}`);
+            throw new Error(`API error: ${error instanceof Error ? error.message : error}`);
         }
     }
 });
@@ -261,7 +313,7 @@ mcp.addTool({
 mcp.addTool({
     name: "list_collections",
     description:
-        "List the known collections in the archive, mapping each Local ID to its human-readable collection name and institution. Use this to interpret the Local ID field in record details: many collections are private holdings or journals rather than RISM library sigla, so the Source field alone does not identify them.",
+        "List the known collections in the archive, mapping each Local ID to its human-readable collection name and institution. Use a Local ID as the collection filter when searching or browsing, or to interpret the Local ID field in record details: many collections are private holdings or journals rather than RISM library sigla, so the Source field alone does not identify them.",
     parameters: z.object({}),
     execute: async () => {
         const entries = Object.entries(COLLECTION_NAMES);
